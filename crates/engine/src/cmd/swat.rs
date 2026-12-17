@@ -64,7 +64,7 @@ pub fn commands() -> Vec<C> {
             .when(need_swat)
             .params("{} — the period simulated, the number of each kind of object, the files, and whether any are missing"),
         C::new("swat.check", "Check SWAT+ Project", WHERE, check).roles(&[]).effects(crate::policy::Effects::NONE).view().when(need_swat).params(
-            r#"{} — input files file.cio names that are missing, and parameter values outside cal_parms.cal's calibration ranges (not necessarily wrong)"#,
+            r#"{} — input files file.cio names that are missing, parameter values outside cal_parms.cal's calibration ranges (not necessarily wrong), and print.prt rows SWAT+ reads as other objects' (read by position, out of its order)"#,
         ),
         C::new("swat.find", "Find SWAT+ Parameter", WHERE, find).roles(&[]).effects(crate::policy::Effects::NONE).view().when(need_swat).params(
             r#"{"query": text (part of a column name, e.g. "cn", "esco", "awc"), "file"?: text (one file, e.g. "hydrology.hyd")} — the files and columns that match, with their records' count and range, and cal_parms.cal's range"#,
@@ -345,10 +345,104 @@ fn summary(s: &mut Session, _: &Value) -> CmdResult {
     }))
 }
 
+/// The order SWAT+ reads `print.prt`'s object rows in when it doesn't go by their names
+/// (`basin_print_codes_read`, SWAT+ revision 60.5.4 and the swatplus-rust engine).
+const PRINT_ORDER: [&str; 52] = [
+    "basin_wb",
+    "basin_nb",
+    "basin_ls",
+    "basin_pw",
+    "basin_aqu",
+    "basin_res",
+    "basin_cha",
+    "basin_sd_cha",
+    "basin_psc",
+    "region_wb",
+    "region_nb",
+    "region_ls",
+    "region_pw",
+    "region_aqu",
+    "region_res",
+    "region_sd_cha",
+    "region_psc",
+    "water_allo",
+    "lsunit_wb",
+    "lsunit_nb",
+    "lsunit_ls",
+    "lsunit_pw",
+    "hru_wb",
+    "hru_nb",
+    "hru_ls",
+    "hru_pw",
+    "hru-lte_wb",
+    "hru-lte_nb",
+    "hru-lte_ls",
+    "hru-lte_pw",
+    "channel",
+    "channel_sd",
+    "aquifer",
+    "reservoir",
+    "recall",
+    "hyd",
+    "ru",
+    "pest",
+    "basin_salt",
+    "hru_salt",
+    "ru_salt",
+    "aqu_salt",
+    "channel_salt",
+    "res_salt",
+    "wetland_salt",
+    "basin_cs",
+    "hru_cs",
+    "ru_cs",
+    "aqu_cs",
+    "channel_cs",
+    "res_cs",
+    "wetland_cs",
+];
+
+/// `print.prt` read by position whose rows don't follow SWAT+'s order: with its labels flag (the
+/// second on the `csvout` line: `dbout`, later `use_obj_lbls`) at `n`, SWAT+ reads the object
+/// rows in its own order whatever their names, so a file with another row (the SWAT+ Editor 2.x
+/// writes `hru_cb`) gives each row after it the next object's flags: `channel_sd` printed daily
+/// prints the aquifers daily. `None` when the rows are read by name or are in order.
+fn print_order(p: &Project) -> Option<Value> {
+    let file = p.file("print.prt")?;
+    let lines: Vec<&str> = file.lines().collect();
+    let flags = lines.iter().position(|l| l.split_whitespace().next() == Some("csvout"))?;
+    let by_position = lines.get(flags + 1)?.split_whitespace().nth(1)? != "y";
+    if !by_position {
+        return None;
+    }
+    let start = lines.iter().position(|l| l.split_whitespace().next() == Some("objects"))? + 1;
+    let rows: Vec<Vec<&str>> =
+        lines.iter().skip(start).map(|l| l.split_whitespace().collect::<Vec<_>>()).filter(|t| t.len() >= 5).collect();
+    let first = rows.iter().zip(PRINT_ORDER).position(|(r, o)| r.first() != Some(&o))?;
+    // The rows whose flags go to another object and that print something.
+    let shifted: Vec<Value> = rows
+        .iter()
+        .zip(PRINT_ORDER)
+        .skip(first)
+        .filter(|(r, o)| r.first() != Some(o) && r.iter().skip(1).take(4).any(|f| *f != "n"))
+        .map(|(r, o)| json!({"row": r.first(), "flags": r.iter().skip(1).take(4).copied().collect::<Vec<_>>().join(" "), "read_as": o}))
+        .collect();
+    let row = rows.get(first).and_then(|r| r.first()).copied().unwrap_or_default();
+    let expected = PRINT_ORDER.get(first).copied().unwrap_or_default();
+    Some(json!({
+        "reads_by_position": true,
+        "from_row": row,
+        "expected": expected,
+        "printing_rows_read_as_others": shifted,
+        "fix": "set print.prt's second flag on the csvout line (dbout, or use_obj_lbls) to y, so SWAT+ reads the rows by their names",
+    }))
+}
+
 fn check(s: &mut Session, _: &Value) -> CmdResult {
     let st = state(s)?;
     let p = &st.project;
     let missing = rustgis_swat_txtinout::cio::missing(p);
+    let print = print_order(p);
     // Every column with a range in cal_parms.cal, in every table.
     let ranges: BTreeMap<String, (f64, f64)> = match table(p, "cal_parms.cal") {
         Some(t) => t
@@ -391,7 +485,8 @@ fn check(s: &mut Session, _: &Value) -> CmdResult {
         "missing_files": missing,
         "outside_calibration_range": out_of_range,
         "note": "cal_parms.cal gives the ranges calibration may change a parameter within; values outside them are not necessarily wrong",
-        "ok": missing.is_empty(),
+        "print_rows_out_of_order": print,
+        "ok": missing.is_empty() && print.is_none(),
     }))
 }
 
@@ -1027,7 +1122,40 @@ mod tests {
         assert_eq!(r["period"]["first_year"], "2015");
         let c = s.run("swat.check", &json!({})).unwrap();
         assert_eq!(c["outside_calibration_range"], json!([]));
+        assert_eq!(c["print_rows_out_of_order"], Value::Null);
         assert_eq!(c["ok"], false);
+    }
+
+    /// A print.prt of the SWAT+ Editor 2.x: read by position (dbout n), with an hru_cb row SWAT+'s
+    /// order hasn't, so channel_sd's daily flag prints the aquifers; with labels (y), it's fine.
+    #[test]
+    fn print_rows_read_as_other_objects_are_found() {
+        let d = scenario();
+        let mut rows: Vec<&str> = PRINT_ORDER.iter().take(26).copied().collect();
+        rows.push("hru_cb");
+        rows.extend(PRINT_ORDER.iter().skip(26).take(12));
+        let print = |labels: &str| {
+            let mut t = format!(
+                "print.prt: test\nnyskip day_start yrc_start day_end yrc_end interval\n3 0 0 0 0 1\naa_int_cnt\n0\ncsvout dbout cdfout\nn {labels} n\nsoilout mgtout hydcon fdcout\nn y n n\nobjects daily monthly yearly avann\n"
+            );
+            for r in &rows {
+                t.push_str(&format!("{r:<20} {} n n y\n", if *r == "channel_sd" { "y" } else { "n" }));
+            }
+            t
+        };
+        std::fs::write(d.path().join("print.prt"), print("n")).unwrap();
+        let mut s = session(&d, false);
+        let c = s.run("swat.check", &json!({})).unwrap();
+        let o = &c["print_rows_out_of_order"];
+        assert_eq!((o["from_row"].clone(), o["expected"].clone()), (json!("hru_cb"), json!("hru-lte_wb")));
+        assert_eq!(o["printing_rows_read_as_others"][0], json!({"row": "hru_cb", "flags": "n n n y", "read_as": "hru-lte_wb"}));
+        assert!(
+            o["printing_rows_read_as_others"].as_array().unwrap().iter().any(|r| r["row"] == "channel_sd" && r["read_as"] == "aquifer")
+        );
+        assert_eq!(c["ok"], false);
+        std::fs::write(d.path().join("print.prt"), print("y")).unwrap();
+        let mut s = session(&d, false);
+        assert_eq!(s.run("swat.check", &json!({})).unwrap()["print_rows_out_of_order"], Value::Null);
     }
 
     #[test]

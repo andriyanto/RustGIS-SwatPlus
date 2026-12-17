@@ -3207,7 +3207,18 @@ fn skills_load_on_demand() {
     let names: Vec<&str> = built.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(
         names,
-        ["thematic-map", "explore-data", "print-layout", "geoprocessing", "add-data", "share-web-map", "swat-model", "swat-edit"]
+        [
+            "thematic-map",
+            "explore-data",
+            "print-layout",
+            "geoprocessing",
+            "add-data",
+            "share-web-map",
+            "swat-model",
+            "swat-edit",
+            "swat-run-results",
+            "swat-diagnose"
+        ]
     );
     assert!(built.iter().all(|s| !s.description.is_empty() && s.body.starts_with('#')));
     // Front matter: name and description, then the body.

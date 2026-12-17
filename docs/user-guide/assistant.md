@@ -201,6 +201,8 @@ complete instructions do not fit. RustGIS comes with these:
 | `share-web-map` | Sharing the map or a layer as files that work without a server: a web map, a web layer, a style, an image |
 | `swat-model` | A SWAT+ model (TxtInOut folder): its period, objects and files, what is missing, where a parameter is and its values |
 | `swat-edit` | Changing a SWAT+ model's parameters: one value or many by a rule (replace, add, multiply), checked against `cal_parms.cal`, reviewed, reverted and saved |
+| `swat-run-results` | Running a SWAT+ model with the swatplus-rust engine and reading it: what `print.prt` prints, the output tables, the basin's water balance, two runs side by side, a run on the map, a hydrograph |
+| `swat-diagnose` | Judging a run against gauge discharge or stage records (NSE, KGE, PBIAS, RSR, Spearman), what stage can't show, and which parameters to calibrate |
 
 On the desktop, the settings' **Skills** list shows every skill and where it comes from,
 with a switch to turn each one on or off:

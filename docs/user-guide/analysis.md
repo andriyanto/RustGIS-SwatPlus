@@ -2417,7 +2417,7 @@ map project and isn't saved with it.
 | Command | What it does |
 | --- | --- |
 | `swat.open` | Reads `file.cio`, the files it names, and those they name (weather and recall files). `"confidential": true` makes every answer counts and statistics only, never a record's name or value; only the user can lift it (`swat.confidential`). |
-| `swat.summary`, `swat.check` | The simulated period, the number of each kind of object, the files and what is missing; values outside `cal_parms.cal`'s calibration ranges (listed, not faults: a project's own values, the SWAT+ Editor's defaults among them, can be outside them). |
+| `swat.summary`, `swat.check` | The simulated period, the number of each kind of object, the files and what is missing; values outside `cal_parms.cal`'s calibration ranges (listed, not faults: a project's own values, the SWAT+ Editor's defaults among them, can be outside them); and `print.prt` rows that SWAT+ reads as other objects' (below). |
 | `swat.find`, `swat.get` | Columns found by part of their name, with each one's range; a column's values, narrowed by record names (`match`, with `*` and `?`) or by another column (`where`). |
 | `swat.set` | Changes the matching records: `replace`, `add` or `multiply` by (1 + value), as SWAT-CUP's `v__`, `a__` and `r__`. A number keeps its decimals and the file its columns; a value outside `cal_parms.cal`'s range is refused unless `force`. |
 | `swat.diff`, `swat.revert` | What changed since the project was opened; undoing all of it, a file's or a column's. |
@@ -2451,6 +2451,16 @@ given to seven significant figures, as the text has them) and from the text othe
 basin's daily tables are never held whole. In the desktop app `swat.output.read`, `swat.compare`,
 `swat.metrics`, `swat.chart` and `swat.map` go on a thread of their own, with their progress and Cancel, as a run does. A confidential
 project's answers give statistics only: no rows, and no object names.
+
+**What a run prints.** `print.prt` lists the objects (`basin_wb`, `channel_sd`, `aquifer`, `hru_wb`,
+`lsunit_wb`, …) with `y` or `n` for daily, monthly, yearly and average annual tables; its first
+`nyskip` years are warm-up and aren't printed. A table is turned on with `swat.set` (`file`
+`print.prt`, `column` `daily`, `match` `channel_sd`, `value` `y`). When the second flag of its
+`csvout` line (`dbout`, later `use_obj_lbls`) is `n`, SWAT+ reads the object rows by position in an
+order of its own, whatever their names: a file whose rows differ from that order, such as the SWAT+
+Editor 2.x's with an `hru_cb` row, gives each row after the difference the next object's flags, so
+`channel_sd` asked for daily prints the aquifers daily. `swat.check` reports such rows
+(`print_rows_out_of_order`); setting that flag to `y` makes SWAT+ read the rows by name.
 
 A rating curve fitted to each run judges the timing and shape of its flows, not their volume: a run
 that loses water to the deep aquifer still fits a stage record, through a smaller `a`. Measured
