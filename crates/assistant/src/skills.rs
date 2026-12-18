@@ -60,6 +60,8 @@ pub fn built_in() -> Vec<Skill> {
         include_str!("../skills/share-web-map/SKILL.md"),
         include_str!("../skills/swat-model/SKILL.md"),
         include_str!("../skills/swat-edit/SKILL.md"),
+        include_str!("../skills/swat-run-results/SKILL.md"),
+        include_str!("../skills/swat-diagnose/SKILL.md"),
     ]
     .iter()
     .filter_map(|text| parse(text).ok())

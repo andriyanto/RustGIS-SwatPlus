@@ -5,7 +5,7 @@ description: Change a SWAT+ model's parameters safely — one value or many by a
 
 # Changing a SWAT+ model
 
-The swat commands commands change the open project in memory; nothing is written until `swat.save`.
+The SWAT+ commands change the open project in memory; nothing is written until `swat.save`.
 
 1. **Find it first** (`swat.find`, `swat.get`): know the file, the column, the records and the current
    values before changing anything. Tell the user what will change.

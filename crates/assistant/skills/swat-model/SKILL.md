@@ -6,7 +6,7 @@ description: Open and look at a SWAT+ model (a TxtInOut folder) — what it simu
 # A SWAT+ model
 
 A SWAT+ project is a TxtInOut folder of text files, *file.cio* naming the others. RustGIS holds one
-beside the map with the swat commands commands (`search_commands` "swat" lists them).
+beside the map with the SWAT+ commands (`search_commands` "swat" lists them).
 
 1. **Open it:** `swat.open` with the folder's `path` (it asks the user, since it reads files). If the
    user says the data is private or confidential, or it is a government agency's or a client's data,
