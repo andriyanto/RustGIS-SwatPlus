@@ -10,7 +10,8 @@
 //! `?lang=de` sets the interface language; `?project=<url>` opens a project by its web address;
 //! `?embed` runs it inside another page (see `embed.rs`).
 //! The GeoLibre tools run in the browser through geolibre-rust's WASI runner, loaded on demand
-//! (see `geolibre.rs`).
+//! (see `geolibre.rs`), and SWAT+ projects through the swatplus-rust engine's WebAssembly module,
+//! published beside the app (see `swat.rs`).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 // Pure logic, tested natively; only the browser build uses it.
@@ -26,6 +27,8 @@ mod geolibre;
 mod parts;
 #[cfg(any(target_arch = "wasm32", test))]
 mod request;
+#[cfg(target_arch = "wasm32")]
+mod swat;
 #[cfg(target_arch = "wasm32")]
 mod web;
 

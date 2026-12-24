@@ -7,10 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// The swatplus-rust release that [`crate::install`] fetches: the version RustGIS-SwatPlus was
-/// tested with. Moved forward by a pull request, after checking the new release's events
-/// against [`crate::Event`].
-pub const RELEASE: &str = "1.2.0";
+pub use crate::RELEASE;
 
 /// The oldest engine version used: 1.1.0 has `--threads`, and every 1.x the events read here.
 pub const SUPPORTED_FROM: (u64, u64, u64) = (1, 1, 0);

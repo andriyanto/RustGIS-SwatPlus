@@ -1,0 +1,90 @@
+# RustGIS-SwatPlus: publishes the browser app, with the SWAT+ engine's WebAssembly module beside it,
+# to this repository's GitHub Pages (https://andriyanto.github.io/rustgis-swatplus/) after every
+# update to main, so a SWAT+ project can be opened and run in a browser with nothing installed.
+#
+# Needs GitHub Pages turned on with "GitHub Actions" as its source (Settings › Pages). The upstream
+# app's own deployment (web-deploy.yml, web.rustgis.app) runs only in opengeos/RustGIS.
+#
+# The engine is LGPL-2.1 and this app Apache-2.0: fetch-swat-wasm.sh puts the pinned release's
+# swat_wasm.wasm, checked against its SHA-256, in swat/ with the release's LICENSE, NOTICE and where
+# its source is; the page loads it at run time and never links it (swatplus-rust's decision K11).
+name: Deploy the web app to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build
+    if: github.repository == 'andriyanto/rustgis-swatplus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: web-pages
+
+      - name: Build the web app
+        run: |
+          set -euo pipefail
+          # Pinned Trunk release, checksum-verified, as web-deploy.yml installs it.
+          curl -sSfL -o "$RUNNER_TEMP/trunk.tar.gz" https://github.com/trunk-rs/trunk/releases/download/v0.21.14/trunk-x86_64-unknown-linux-gnu.tar.gz
+          echo "f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b  $RUNNER_TEMP/trunk.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin" && tar xzf "$RUNNER_TEMP/trunk.tar.gz" -C "$RUNNER_TEMP/bin" trunk
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          cd apps/rustgis-web
+          trunk build --release --public-url ./
+
+      - name: Add the SWAT+ engine's module
+        run: sh apps/rustgis-web/fetch-swat-wasm.sh dist/web
+
+      - name: Add the service worker
+        run: cargo xtask web-pwa dist/web
+
+      - name: Check the site
+        working-directory: dist/web
+        run: |
+          set -euo pipefail
+          test -f index.html && test -f sw.js && test -f swat/swat_wasm.wasm && test -f swat/LICENSE
+          touch .nojekyll
+          oversized=$(find . -type f -size +104857600c -print)
+          if [ -n "$oversized" ]; then
+            echo "::error::A file exceeds GitHub Pages' 100 MB per-file limit: $oversized"
+            exit 1
+          fi
+          echo "Built site: $(du -sh . | cut -f1)"
+
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: dist/web
+
+  deploy:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

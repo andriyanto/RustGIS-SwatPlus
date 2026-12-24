@@ -2416,7 +2416,7 @@ map project and isn't saved with it.
 
 | Command | What it does |
 | --- | --- |
-| `swat.open` | Reads `file.cio`, the files it names, and those they name (weather and recall files). `"confidential": true` makes every answer counts and statistics only, never a record's name or value; only the user can lift it (`swat.confidential`). |
+| `swat.open` | Reads `file.cio`, the files it names, and those they name (weather and recall files), from the folder at `path` or from a ZIP archive of it (`path` to a `.zip` file, or `data`, the archive in base64, as the web app opens one; `file.cio` at the top or in one folder, and the folder's other files that aren't a run's tables). `"confidential": true` makes every answer counts and statistics only, never a record's name or value; only the user can lift it (`swat.confidential`). |
 | `swat.summary`, `swat.check` | The simulated period, the number of each kind of object, the files and what is missing; values outside `cal_parms.cal`'s calibration ranges (listed, not faults: a project's own values, the SWAT+ Editor's defaults among them, can be outside them); and `print.prt` rows that SWAT+ reads as other objects' (below). |
 | `swat.find`, `swat.get` | Columns found by part of their name, with each one's range; a column's values, narrowed by record names (`match`, with `*` and `?`) or by another column (`where`). |
 | `swat.set` | Changes the matching records: `replace`, `add` or `multiply` by (1 + value), as SWAT-CUP's `v__`, `a__` and `r__`. A number keeps its decimals and the file its columns; a value outside `cal_parms.cal`'s range is refused unless `force`. |
@@ -2444,7 +2444,22 @@ In the desktop app a run goes on a thread of its own, as a large read does: the 
 it with the days the engine has simulated and Cancel, which stops the engine. A stopped run keeps its
 folder and its `run.json`, which says so (`stopped`), and isn't added to `swat.runs`; a failed one
 is, with the engine's `error`. The command line, scripts and the AI Assistant wait for the run; agents connected over
-MCP get its answer when it lands, with the app free meanwhile. The web app doesn't run models yet.
+MCP get its answer when it lands, with the app free meanwhile.
+
+**In the browser.** The web app opens a project from a zipped TxtInOut folder: Open SWAT+ Project
+asks for the `.zip`, and a `.zip` holding a `file.cio` dropped on the map opens the same way. Run
+SWAT+ Project runs it with the engine's WebAssembly module (`swat_wasm.wasm` of the pinned
+release), which the web build publishes beside the app with the release's licence (`swat/` on the
+site) and which the page checks against its SHA-256 before it runs. The module runs in a Web
+Worker, so the map keeps working; the status bar shows the simulated days and Cancel, which ends
+the worker, and the run is recorded in `swat.runs` as on the desktop (`engine` names the module and
+its version). Tables default to text (`format`), and the last run's stay in the page: Download
+SWAT+ Tables (`ui.swatTables`) saves them as a tar archive. The output commands (`swat.output.*`,
+`swat.balance`, `swat.metrics`, `swat.chart`, `swat.map`) read run folders and are the desktop's
+for now; a script or the AI Assistant in the browser can't wait for a run. The results can differ
+from the program's in the last bits of a few values, as the module's math functions are Rust's own
+(swatplus-rust's `docs/runner.md`). A web build gets the module with
+`sh apps/rustgis-web/fetch-swat-wasm.sh dist/web` after `trunk build`.
 
 The tables are read a row at a time, from the Parquet file when a run wrote one (its 32-bit values
 given to seven significant figures, as the text has them) and from the text otherwise, so a large

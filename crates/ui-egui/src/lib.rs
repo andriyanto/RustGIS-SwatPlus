@@ -124,6 +124,8 @@ mod spectralui;
 mod sqlbox;
 mod sqlpane;
 mod stacui;
+/// SWAT+ projects run in the browser with the engine's WebAssembly module (RustGIS-SwatPlus).
+pub mod swatweb;
 mod table;
 mod textform;
 pub mod theme;
@@ -502,6 +504,10 @@ pub struct Services {
     /// …and runs one tool in its in-memory `/work` folder, putting the new files and printed
     /// lines in the slot. The desktop app runs tools through the `geolibre` program instead.
     pub geolibre_run: Option<Box<dyn Fn(rustgis_engine::cmd::gp::ExternalRun, Slot<rustgis_engine::cmd::gp::ExternalOutput>)>>,
+    /// The browser's SWAT+ engine: runs a project with the engine's WebAssembly module in a Web
+    /// Worker, counting the days and answering how it ended in the slot (`swatweb`). The desktop
+    /// runs the `swatplus-rust` program instead.
+    pub swat_run: Option<Box<dyn Fn(rustgis_engine::cmd::swat::WebRun, swatweb::SwatSlot)>>,
     /// Downloads a URL into the slot (the browser's fetch; the desktop downloads on a thread).
     pub fetch: Option<Box<dyn Fn(&str, Slot<Result<Vec<u8>, String>>)>>,
     /// Makes an HTTP request (the AI assistant's calls to its model) and puts the response, of any
@@ -989,6 +995,8 @@ pub struct UiState {
     /// session's download id, the address and where the download lands. A later one replaces it;
     /// opening another project meanwhile drops it.
     pub project_download: Option<(u64, String, Slot<Result<Vec<u8>, String>>)>,
+    /// A SWAT+ run in the page (the browser), until it lands (`swatweb`).
+    pub swat_web: Option<swatweb::Running>,
     /// The SQL pane's editor, results and history.
     pub sql: sqlpane::State,
     /// GeoTIFFs, FlatGeobufs and GeoParquets by address whose headers are being read: those
@@ -1215,6 +1223,7 @@ impl Default for UiState {
             dxf_waiting: std::collections::VecDeque::new(),
             downloads: Vec::new(),
             project_download: None,
+            swat_web: None,
             sql: Default::default(),
             cog_probes: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -2505,6 +2514,13 @@ impl RustGisApp {
             }
             return result;
         }
+        // A zipped SWAT+ TxtInOut folder (it has a file.cio) opens as the SWAT+ project, not as
+        // data.
+        if lower.ends_with(".zip") && self.ui.pending_open.is_none() && opts.is_none() && rustgis_engine::cmd::swat::is_txtinout_zip(bytes)
+        {
+            use base64::Engine;
+            return self.run("swat.open", json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)}));
+        }
         // A plugin package: ask before installing it.
         if lower.ends_with(".rgplugin") {
             pluginsui::received(self, bytes.to_vec(), None);
@@ -3248,6 +3264,10 @@ impl RustGisApp {
 
     /// Runs a command by id: `ui.*` here, everything else in the engine.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        // A SWAT+ run in the browser goes to the page's engine module, never a blocking call.
+        if swatweb::runs_here(self, id, &params) {
+            return swatweb::start(self, params);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.session.statistics_need_read_ahead(self.reads_off_frame);
         #[cfg(not(target_arch = "wasm32"))]
@@ -5062,6 +5082,7 @@ impl RustGisApp {
                     "ramps" => ("ramp.add", &["rgisramp", "xml", "qml", "txt", "clr", "cpt"], "Colour ramps (RustGIS, QGIS, GDAL, GMT)"),
                     "importStyles" => ("style.import", &["rgislyr", "rgismap", "rgis", "rgisx"], "RustGIS layers, maps and projects"),
                     "geolibreProject" => ("project.importGeolibre", &["geolibre", "json"], "GeoLibre project"),
+                    "swatProject" => ("swat.open", &["zip"], "SWAT+ project (a zipped TxtInOut folder)"),
                     "qgisProject" => ("project.importQgis", &["qgs", "qgz"], "QGIS project"),
                     "qgisStyle" => ("style.importQgis", &["qml"], "QGIS layer style"),
                     "template" => ("project.fromTemplate", &["rgistemplate"], "RustGIS project template"),
@@ -5084,6 +5105,7 @@ impl RustGisApp {
                         "ramps" => "ramp",
                         "geolibreProject" => "project",
                         "qgisProject" => "qgisProject",
+                        "swatProject" => "swatProject",
                         _ => "item",
                     });
                 } else if let Some(path) = dialogs::pick_open(exts, tl!(label)) {
@@ -5092,6 +5114,7 @@ impl RustGisApp {
                     return r;
                 }
             }
+            "ui.swatTables" => return swatweb::download_tables(self),
             "ui.addFolder" => {
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(dir) = crate::filedialog::FileDialog::new().pick_folder() {
@@ -6988,6 +7011,7 @@ impl RustGisApp {
         #[cfg(not(target_arch = "wasm32"))]
         panes::poll_tool_run(self, ctx);
         self.poll_downloads();
+        swatweb::poll(self, ctx);
         let _ = self.deliver_gp_files(Ok(Value::Null));
         // A value picked under Dynamic Text lasts while the text tool does, however the tool
         // changes (Esc, another tool, a text placed without Keep Tool, a command).

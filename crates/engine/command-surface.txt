@@ -591,11 +591,11 @@ swat.installEngine
 swat.map layer? field table column key? stat? run? from? to? name? classes?
 swat.metrics observed run? table? column? match? unit? from? to? step? rating?
 swat.observed path? name? column? kind? dateColumn? dayFirst? missing?
-swat.open path confidential?
+swat.open path? data? confidential?
 swat.output.list run?
 swat.output.read run? table columns? match? unit? from? to? limit?
 swat.revert file? column?
-swat.run fixSwat? threads? format? folder?
+swat.run fixSwat? threads? format? folder? landed?
 swat.runs
 swat.save path?
 swat.set file column value mode? match? where? force?
