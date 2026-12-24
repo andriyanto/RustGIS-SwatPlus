@@ -358,7 +358,7 @@ pub fn zone_mean(r: &Raster, band: usize, polys: &[Vec<Vec<rustgis_data::Coord>>
         let (col, row) = r.pixel_at(mid)?;
         return r.value(band, col, row).map(|v| (f64::from(v), 1.0));
     }
-    (wsum > 0.0).then(|| (sum / wsum, wsum / all))
+    (wsum > 0.0).then_some((sum / wsum, wsum / all))
 }
 
 fn zonal(s: &mut Session, p: &Value) -> CmdResult {
