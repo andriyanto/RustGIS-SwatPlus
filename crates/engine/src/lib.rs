@@ -55,6 +55,9 @@ pub use rustgis_geom as geom;
 pub use rustgis_map as map;
 pub use rustgis_plugins as plugins;
 pub use rustgis_render as render;
+/// The SWAT+ engine's runs (RustGIS-SwatPlus): the browser's app takes the module's address and
+/// checksum from it.
+pub use rustgis_swat_run as swat_run;
 
 use std::path::PathBuf;
 

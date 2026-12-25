@@ -521,6 +521,11 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
                 #[cfg(not(target_arch = "wasm32"))]
                 source_open_status(app, ui, &t);
                 crate::geocodeui::status(app, ui);
+                // A SWAT+ run in the page (the browser): its days and Cancel.
+                if crate::swatweb::busy(app) {
+                    sep(ui, &t);
+                    crate::swatweb::status(app, ui, &t);
+                }
                 // Downloads and windows being read off the frame, each with its Cancel.
                 if !app.ui.downloads.is_empty() || window_reads_under_way(app) {
                     sep(ui, &t);
@@ -668,7 +673,7 @@ pub(crate) fn background_busy(app: &RustGisApp) -> bool {
     if app.export_job.is_some() || crate::readjob::showing(app) || sources_opening(app) {
         return true;
     }
-    !app.ui.downloads.is_empty() || window_reads_under_way(app)
+    !app.ui.downloads.is_empty() || window_reads_under_way(app) || crate::swatweb::busy(app)
 }
 
 /// That work's progress and Cancel, as the status bar draws them, for a shell without one.
@@ -684,6 +689,9 @@ pub(crate) fn background_status(app: &mut RustGisApp, ui: &mut Ui) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     source_open_status(app, ui, &t);
+    if crate::swatweb::busy(app) {
+        crate::swatweb::status(app, ui, &t);
+    }
     if !app.ui.downloads.is_empty() || window_reads_under_way(app) {
         downloads_status(app, ui, &t);
     }
@@ -778,7 +786,7 @@ fn parse_scale(text: &str) -> Option<f64> {
         } else {
             parse_scale(up)?
         };
-        return (times.is_finite() && times > 0.0).then(|| 1.0 / times);
+        return (times.is_finite() && times > 0.0).then_some(1.0 / times);
     }
     let chars: Vec<char> = t.chars().collect();
     for (i, c) in chars.iter().enumerate() {
@@ -1068,6 +1076,7 @@ pub(crate) const UI_COMMANDS: &[(&str, &str, &str)] = &[
     ("ui.sharpTiles", "Toggle Sharp Tiles on HiDPI Displays", "Settings › Map Tiles"),
     ("ui.map.gpu", "Toggle GPU Rendering", "View"),
     ("ui.importShapefile", "Import Shapefile with Projection…", "Home › Add"),
+    ("ui.swatTables", "Download SWAT+ Tables", "Analyze › SWAT+"),
     ("ui.measurementUnits", "Toggle Imperial Measurements", "Home › Inspect › Measure"),
     ("ui.coordinateFormat", "Next Coordinate Format", "View"),
     ("ui.moveSharedVertices", "Shared Vertices", "Edit › Features"),
@@ -1100,6 +1109,9 @@ fn search_action(id: &str) -> Option<SearchAction> {
         "edit.previewShapeConversion" => Command("ui.convertShape"),
         "project.saveAs" => Command("ui.saveAs"),
         "project.addFolder" => Command("ui.addFolder"),
+        // In the browser a SWAT+ project opens from a zipped TxtInOut folder, picked.
+        #[cfg(target_arch = "wasm32")]
+        "swat.open" => OpenItem("swatProject"),
         "project.fromTemplate" => OpenItem("template"),
         "project.saveTemplate" | "project.newTemplate" => SaveItem("template"),
         "project.package" => SaveItem("projectPackage"),

@@ -1262,6 +1262,7 @@ fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, e
     let open_inbox = inbox.clone();
     let font_ctx = ctx.clone();
     let (gl_list_ctx, gl_run_ctx) = (ctx.clone(), ctx.clone());
+    let swat_ctx = ctx.clone();
     let font_sink = font_inbox.clone();
     let fetch_ctx = ctx.clone();
     let http_ctx = ctx.clone();
@@ -1370,6 +1371,8 @@ fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, e
                     rustgis_ui_egui::tl!("Projects and JSON data (RustGIS, GeoLibre)"),
                     &["rgis", "rgisx", "rgispkg", "geolibre", "json"],
                 )
+            } else if purpose == "swatProject" {
+                rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("SWAT+ project (a zipped TxtInOut folder)"), &["zip"])
             } else if purpose == "qgisProject" {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("QGIS project"), &["qgs", "qgz"])
             } else if purpose == "item" {
@@ -1428,6 +1431,7 @@ fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, e
         inbox: Some(inbox),
         geolibre_manifests: Some(Box::new(move |slot| crate::geolibre::manifests(slot, gl_list_ctx.clone()))),
         geolibre_run: Some(Box::new(move |job, slot| crate::geolibre::run(job, slot, gl_run_ctx.clone()))),
+        swat_run: Some(Box::new(move |job, slot| crate::swat::run(job, slot, swat_ctx.clone()))),
         http: Some(Box::new(move |req, slot| {
             let ctx = http_ctx.clone();
             wasm_bindgen_futures::spawn_local(async move {

@@ -44,6 +44,8 @@ rustix = { version = "1.1", features = ["process", "fs"] }
 
 [dev-dependencies]
 tempfile = "3"
+# SWAT+ projects opened from a zipped TxtInOut folder, as the browser opens them.
+zip = { version = "9", default-features = false, features = ["deflate"] }
 # PDF downloads drawn off the frame (#2336).
 rustgis-engine = { workspace = true, features = ["pdf"] }
 rustgis-plugins = { workspace = true, features = ["testing"] }

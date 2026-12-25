@@ -14,6 +14,11 @@
 //! desktop app the run goes on a thread of its own (`reads::IN_BACKGROUND`), with the engine's
 //! days as its progress and Cancel stopping the engine.
 //!
+//! In the browser the project opens from a zipped TxtInOut folder (`swat.open` with `data`, also
+//! on the desktop), and the app runs it with the engine's WebAssembly module in a Web Worker
+//! ([`web_start`] → `Services::swat_run` → [`web_complete`] → `swat.run {"landed"}`, as GeoLibre's
+//! tools run there), never as a blocking call; the run's tables stay in the page.
+//!
 //! A project opened as confidential (data that may not leave the computer) answers with counts
 //! and statistics only, never a record's name or value; only the user can lift that
 //! (`swat.confidential` is reserved to them).
@@ -29,11 +34,13 @@ use crate::{CmdResult, CommandSpec as C, Session};
 
 const WHERE: &str = "Analyze › SWAT+";
 
-/// The most files, and bytes, a project may have: a large basin's weather files are big.
-#[cfg(not(target_arch = "wasm32"))]
+/// The most files, and bytes, a project may have: a large basin's weather files are big. The
+/// browser holds the project in its memory, whose WebAssembly address space is 4 GB at most.
 const MAX_FILES: usize = 20_000;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_BYTES: u64 = 4 << 30;
+#[cfg(target_arch = "wasm32")]
+const MAX_BYTES: u64 = 1 << 30;
 /// The most records a reply lists (the statistics cover them all).
 pub(super) const MAX_LISTED: usize = 500;
 
@@ -51,12 +58,35 @@ pub struct SwatState {
     pub runs: Vec<Value>,
     /// Observed series loaded for it (`swat.observed`), by name.
     pub observed: BTreeMap<String, super::swat_output::Observed>,
+    /// In the browser: the run started and not yet landed ([`web_start`]).
+    pub web_pending: Option<WebPending>,
+    /// In the browser: the last run's number and its tables, as the engine's module gave them
+    /// (only the last run's are kept: a daily table can be hundreds of megabytes).
+    pub web_output: Option<(u32, std::sync::Arc<rustgis_swat_run::web::Output>)>,
+    /// How many runs were made in the browser since it was opened (their numbers).
+    pub web_runs: u32,
+}
+
+impl SwatState {
+    fn new(dir: Option<std::path::PathBuf>, project: Project, confidential: bool) -> Self {
+        SwatState {
+            dir,
+            original: project.clone(),
+            project,
+            confidential,
+            runs: Vec::new(),
+            observed: BTreeMap::new(),
+            web_pending: None,
+            web_output: None,
+            web_runs: 0,
+        }
+    }
 }
 
 pub fn commands() -> Vec<C> {
     vec![
         C::new("swat.open", "Open SWAT+ Project", WHERE, open).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).view().params(
-            r#"{"path": "a TxtInOut folder (with file.cio)", "confidential"?: bool (answers carry counts and statistics only, no record names or values; only the user can lift it)} — reads the project's input files"#,
+            r#"{"path"?: "a TxtInOut folder (with file.cio), or a ZIP archive of one", "data"?: "a ZIP archive of a TxtInOut folder, base64 (how the browser opens a project)", "confidential"?: bool (answers carry counts and statistics only, no record names or values; only the user can lift it)} — reads the project's input files"#,
         ),
         C::new("swat.close", "Close SWAT+ Project", WHERE, close).roles(&[]).effects(crate::policy::Effects::NONE).view().when(need_swat).params("{} — closes the SWAT+ project (unsaved changes are lost)"),
         C::new("swat.summary", "SWAT+ Project Summary", WHERE, summary).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -104,7 +134,7 @@ pub fn commands() -> Vec<C> {
             .view()
             .params(r#"{} — downloads the swatplus-rust release RustGIS-SwatPlus was tested with, checks its SHA-256 and installs it"#),
         C::new("swat.run", "Run SWAT+ Project", WHERE, run).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).view().when(need_swat).params(
-            r#"{"fixSwat"?: bool (correct SWAT+'s bugs: results then differ from SWAT+'s; default false), "threads"?: number (with fixSwat; default all), "format"?: "parquet" (default) | "text" | "both", "folder"?: "where the runs go (default: the app's data folder)"} — runs the project as edited with the swatplus-rust engine and records the run"#,
+            r#"{"fixSwat"?: bool (correct SWAT+'s bugs: results then differ from SWAT+'s; default false), "threads"?: number (with fixSwat; default all), "format"?: "parquet" (default) | "text" | "both", "folder"?: "where the runs go (default: the app's data folder)", "landed"?: number (the browser's run the app finished, handed back to be recorded)} — runs the project as edited with the swatplus-rust engine and records the run; in the browser the app runs it with the engine's WebAssembly module (text tables by default, kept in the page)"#,
         ),
         C::new("swat.runs", "SWAT+ Runs", WHERE, runs)
             .roles(&[])
@@ -130,42 +160,49 @@ pub(super) fn state_mut(s: &mut Session) -> Result<&mut SwatState, String> {
 // ---------------------------------------------------------------------------------------------
 // Opening
 
-#[cfg(not(target_arch = "wasm32"))]
 fn open(s: &mut Session, p: &Value) -> CmdResult {
-    let dir = std::path::PathBuf::from(ps(p, "path").map(str::trim).filter(|d| !d.is_empty()).ok_or("give the TxtInOut folder's path")?);
-    let project = read_folder(&dir)?;
-    let st = SwatState {
-        dir: Some(dir),
-        original: project.clone(),
-        project,
-        confidential: b(p, "confidential").unwrap_or(false),
-        runs: Vec::new(),
-        observed: BTreeMap::new(),
+    use base64::Engine;
+    let (dir, project) = match (ps(p, "data"), ps(p, "path").map(str::trim).filter(|d| !d.is_empty())) {
+        (Some(data), _) => {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| format!("data isn't base64: {e}"))?;
+            (None, read_zip(&bytes)?)
+        }
+        (None, Some(path)) => open_path(path)?,
+        (None, None) => return Err("give the TxtInOut folder's path, or a ZIP archive of it".into()),
     };
-    s.swat = Some(Box::new(st));
+    s.swat = Some(Box::new(SwatState::new(dir, project, b(p, "confidential").unwrap_or(false))));
     summary(s, &json!({}))
 }
 
-#[cfg(target_arch = "wasm32")]
-fn open(_: &mut Session, _: &Value) -> CmdResult {
-    Err("SWAT+ projects open from a folder, in the desktop app".into())
+/// A folder, or a ZIP archive of one (no folder to save to or run from then).
+#[cfg(not(target_arch = "wasm32"))]
+fn open_path(path: &str) -> Result<(Option<std::path::PathBuf>, Project), String> {
+    let path = std::path::PathBuf::from(path);
+    if path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if size > MAX_BYTES {
+            return Err(format!("{}: larger than a project this reads ({} MB)", path.display(), size >> 20));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        return read_zip(&bytes).map(|p| (None, p)).map_err(|e| format!("{}: {e}", path.display()));
+    }
+    let project = read_folder(&path)?;
+    Ok((Some(path), project))
 }
 
-/// Reads the files of the scenario in `dir`: `file.cio`, what it names, and what those name in
-/// turn (weather files, recall files), until nothing new is named.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn read_folder(dir: &std::path::Path) -> Result<Project, String> {
-    let read = |name: &str| -> Result<Option<Vec<u8>>, String> {
-        let path = dir.join(name);
-        match std::fs::metadata(&path) {
-            Ok(m) if m.is_file() => std::fs::read(&path).map(Some).map_err(|e| format!("{name}: {e}")),
-            _ => Ok(None),
-        }
-    };
-    let cio = read("file.cio")?.ok_or_else(|| format!("{}: no file.cio here (a SWAT+ TxtInOut folder has one)", dir.display()))?;
+#[cfg(target_arch = "wasm32")]
+fn open_path(_: &str) -> Result<(Option<std::path::PathBuf>, Project), String> {
+    Err("in the browser a SWAT+ project opens from a ZIP archive of its TxtInOut folder: pick it with Open SWAT+ Project, or drop it on the map".into())
+}
+
+/// Reads a scenario's files through `read` (a file's bytes, or `None` when there is none):
+/// `file.cio`, what it names, and what those name in turn (weather files, recall files), until
+/// nothing new is named. `place` names where it reads, for the errors.
+fn read_scenario(read: &mut dyn FnMut(&str, u64) -> Result<Option<Vec<u8>>, String>, place: &str) -> Result<(Project, u64), String> {
+    let cio = read("file.cio", MAX_BYTES)?.ok_or_else(|| format!("{place}: no file.cio here (a SWAT+ TxtInOut folder has one)"))?;
+    let mut bytes = cio.len() as u64;
     let mut project = rustgis_swat_txtinout::read([("file.cio", cio)]);
     let mut tried: BTreeSet<String> = BTreeSet::from(["file.cio".to_string()]);
-    let mut bytes = 0u64;
     loop {
         let wanted: Vec<String> = rustgis_swat_txtinout::cio::inputs(&project).into_iter().filter(|n| !tried.contains(n)).collect();
         if wanted.is_empty() {
@@ -174,21 +211,108 @@ pub fn read_folder(dir: &std::path::Path) -> Result<Project, String> {
         for name in wanted {
             tried.insert(name.clone());
             // A name stays inside the folder.
-            if name.contains("..") || std::path::Path::new(&name).is_absolute() {
+            if name.contains("..") || std::path::Path::new(&name).is_absolute() || name.starts_with('/') {
                 continue;
             }
-            if let Some(b) = read(&name)? {
+            if let Some(b) = read(&name, MAX_BYTES.saturating_sub(bytes))? {
                 bytes += b.len() as u64;
                 if bytes > MAX_BYTES || project.files.len() >= MAX_FILES {
                     return Err(format!(
-                        "{}: the project is larger than this reads ({} files, {} MB)",
-                        dir.display(),
+                        "{place}: the project is larger than this reads ({} files, {} MB)",
                         project.files.len(),
                         bytes >> 20
                     ));
                 }
                 project.files.insert(name, rustgis_swat_txtinout::decode(&b));
             }
+        }
+    }
+    Ok((project, bytes))
+}
+
+/// Reads the files of the scenario in `dir` ([`read_scenario`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_folder(dir: &std::path::Path) -> Result<Project, String> {
+    let mut read = |name: &str, _: u64| -> Result<Option<Vec<u8>>, String> {
+        let path = dir.join(name);
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => std::fs::read(&path).map(Some).map_err(|e| format!("{name}: {e}")),
+            _ => Ok(None),
+        }
+    };
+    read_scenario(&mut read, &dir.display().to_string()).map(|(p, _)| p)
+}
+
+/// Whether a file of a TxtInOut folder looks like one a run writes (a table as text, CSV or
+/// Parquet, a `.out` file) rather than one it reads, by its name alone.
+fn output_like(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".txt", ".csv", ".parquet", ".out"].iter().any(|e| lower.ends_with(e))
+}
+
+/// Whether `bytes` are a ZIP archive holding a SWAT+ TxtInOut folder (a `file.cio`), as a dropped
+/// file is told from data.
+pub fn is_txtinout_zip(bytes: &[u8]) -> bool {
+    let Ok(mut zip) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else { return false };
+    (0..zip.len().min(MAX_FILES * 2))
+        .any(|i| zip.by_index_raw(i).ok().and_then(|f| f.name().ok().map(|n| n == "file.cio" || n.ends_with("/file.cio"))).unwrap_or(false))
+}
+
+/// Reads the scenario in a ZIP archive of its TxtInOut folder: `file.cio` at the top or in one
+/// folder (the shallowest), the files it names ([`read_scenario`]), and the folder's other files
+/// that aren't a run's tables, as SWAT+ opens some by names of its own (`puddle.ops`,
+/// `transplant.plt`, `treatment.trt`). The archive's sizes are checked as it is read.
+pub fn read_zip(bytes: &[u8]) -> Result<Project, String> {
+    use std::io::Read;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| format!("not a ZIP archive: {e}"))?;
+    if zip.len() > MAX_FILES * 2 {
+        return Err(format!("the archive holds {} entries, more than a project this reads", zip.len()));
+    }
+    let mut names: Vec<(String, usize)> = Vec::new();
+    for i in 0..zip.len() {
+        let Ok(f) = zip.by_index_raw(i) else { continue };
+        let Ok(name) = f.name().map(|n| n.replace('\\', "/")) else { continue };
+        // Folders, and the resource forks macOS adds to an archive.
+        if f.is_dir() || name.split('/').any(|part| part == "__MACOSX" || part.starts_with("._")) {
+            continue;
+        }
+        names.push((name, i));
+    }
+    let depth = |n: &str| n.matches('/').count();
+    let cios: Vec<&str> = names.iter().map(|(n, _)| n.as_str()).filter(|n| *n == "file.cio" || n.ends_with("/file.cio")).collect();
+    let shallowest = cios.iter().map(|n| depth(n)).min().ok_or("the archive has no file.cio (zip a SWAT+ TxtInOut folder)")?;
+    let tops: Vec<&&str> = cios.iter().filter(|n| depth(n) == shallowest).collect();
+    if tops.len() > 1 {
+        let folders: Vec<&str> = tops.iter().map(|n| n.strip_suffix("file.cio").unwrap_or(n)).collect();
+        return Err(format!("the archive holds {} TxtInOut folders ({}): zip one", tops.len(), folders.join(", ")));
+    }
+    let prefix = tops.first().map(|n| n.strip_suffix("file.cio").unwrap_or_default().to_string()).unwrap_or_default();
+    let inside: BTreeMap<String, usize> = names.iter().filter_map(|(n, i)| n.strip_prefix(&prefix).map(|r| (r.to_string(), *i))).collect();
+    let mut read = |name: &str, room: u64| -> Result<Option<Vec<u8>>, String> {
+        let Some(&i) = inside.get(name) else { return Ok(None) };
+        let f = zip.by_index(i).map_err(|e| format!("{name}: {e}"))?;
+        if f.size() > room {
+            return Err(format!("{name}: the project is larger than this reads ({} MB)", MAX_BYTES >> 20));
+        }
+        let mut b = Vec::with_capacity(usize::try_from(f.size()).unwrap_or(0).min(64 << 20));
+        // The declared size isn't trusted: read no more than the room left.
+        f.take(room.saturating_add(1)).read_to_end(&mut b).map_err(|e| format!("{name}: {e}"))?;
+        if b.len() as u64 > room {
+            return Err(format!("{name}: the project is larger than this reads ({} MB)", MAX_BYTES >> 20));
+        }
+        Ok(Some(b))
+    };
+    let (mut project, mut bytes) = read_scenario(&mut read, "the archive")?;
+    for name in inside.keys() {
+        if project.files.contains_key(name) || output_like(name) || name.contains("..") || name.starts_with('/') {
+            continue;
+        }
+        if project.files.len() >= MAX_FILES {
+            return Err(format!("the project is larger than this reads ({} files)", project.files.len()));
+        }
+        if let Some(b) = read(name, MAX_BYTES.saturating_sub(bytes))? {
+            bytes += b.len() as u64;
+            project.files.insert(name.clone(), rustgis_swat_txtinout::decode(&b));
         }
     }
     Ok(project)
@@ -1021,6 +1145,9 @@ pub(crate) fn run_ahead(s: &mut Session, p: &Value) -> Result<Option<super::read
 /// same.
 #[cfg(not(target_arch = "wasm32"))]
 fn run(s: &mut Session, p: &Value) -> CmdResult {
+    if let Some(id) = p.get("landed").and_then(Value::as_u64) {
+        return land_web(s, id);
+    }
     let record = match super::reads::take::<Result<Value, String>>(s, RUN_KEY) {
         Some(made) => made?,
         // Here and now (the command line, a script, the assistant): the run's progress and Cancel
@@ -1047,22 +1174,219 @@ fn run(s: &mut Session, p: &Value) -> CmdResult {
 
 #[cfg(target_arch = "wasm32")]
 fn engine(_: &mut Session, _: &Value) -> CmdResult {
-    Ok(json!({"found": false, "hint": "SWAT+ projects run in the desktop app"}))
+    use rustgis_swat_run::web;
+    Ok(json!({
+        "module": web::MODULE, "release": rustgis_swat_run::RELEASE, "sha256": web::MODULE_SHA256,
+        "hint": "in the browser the app loads the engine's WebAssembly module from this site when a run starts, and checks its SHA-256",
+    }))
 }
 
 #[cfg(target_arch = "wasm32")]
 fn set_engine(_: &mut Session, _: &Value) -> CmdResult {
-    Err("the SWAT+ engine is located in the desktop app".into())
+    Err("the SWAT+ engine is located in the desktop app; the browser loads its WebAssembly module from the site".into())
 }
 
 #[cfg(target_arch = "wasm32")]
 fn install_engine(_: &mut Session, _: &Value) -> CmdResult {
-    Err("the SWAT+ engine is installed in the desktop app".into())
+    Err("the SWAT+ engine is installed in the desktop app; the browser loads its WebAssembly module from the site".into())
 }
 
 #[cfg(target_arch = "wasm32")]
-fn run(_: &mut Session, _: &Value) -> CmdResult {
-    Err("SWAT+ projects run in the desktop app".into())
+fn run(s: &mut Session, p: &Value) -> CmdResult {
+    if let Some(id) = p.get("landed").and_then(Value::as_u64) {
+        return land_web(s, id);
+    }
+    Err("in the browser a SWAT+ run is started by the app (Run SWAT+ Project), which runs the engine's module beside the page; a script can't wait for it".into())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Running in the browser
+
+/// A run the browser's app makes with the engine's WebAssembly module: hand [`Self::input`] and
+/// [`Self::flags`] to the module (`swat_run`), then the outcome to [`web_complete`] with
+/// [`Self::id`], then land it with `swat.run {"landed": id}`.
+#[derive(Clone)]
+pub struct WebRun {
+    pub id: u64,
+    /// The project as edited, as a tar archive of its files.
+    pub input: Vec<u8>,
+    pub flags: u32,
+    /// How many files the archive holds.
+    pub files: usize,
+}
+
+/// Without the archive's bytes.
+impl std::fmt::Debug for WebRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebRun")
+            .field("id", &self.id)
+            .field("flags", &self.flags)
+            .field("files", &self.files)
+            .field("bytes", &self.input.len())
+            .finish()
+    }
+}
+
+/// How a browser run ended.
+pub enum WebEnd {
+    /// The module's answer (the tar archive after its length) and how long it ran.
+    Done { output: Vec<u8>, seconds: f64, days: u64 },
+    /// Cancelled: the worker was ended.
+    Stopped,
+    /// The module couldn't be loaded or stopped unexpectedly.
+    Failed(String),
+}
+
+/// A browser run started and not yet landed: what it was asked, and how it ended once it has.
+#[derive(Clone)]
+pub struct WebPending {
+    id: u64,
+    changed: Vec<String>,
+    changes: Value,
+    fixes: bool,
+    format: &'static str,
+    inputs_sha256: String,
+    started: u64,
+    /// How it ended (`web_complete`): the module's answer, how long and how many days, or an error;
+    /// `None` inside `Some` once stopped.
+    landed: Option<Option<Result<(Vec<u8>, f64, u64), String>>>,
+}
+
+/// Without the module's answer, which can be hundreds of megabytes.
+impl std::fmt::Debug for WebPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebPending").field("id", &self.id).field("ended", &self.landed.is_some()).finish()
+    }
+}
+
+/// Starts a run of the project as edited in the browser: checks `swat.run`'s parameters and makes
+/// the input archive, kept with the project until [`web_complete`]. One run at a time. Tables
+/// default to text, which the browser reads; `folder` and `threads` are the desktop's.
+pub fn web_start(s: &mut Session, p: &Value) -> Result<WebRun, String> {
+    use rustgis_swat_run::web;
+    let (parquet, text, format) = match ps(p, "format").unwrap_or("text") {
+        "text" => (false, true, "text"),
+        "parquet" => (true, false, "parquet"),
+        "both" => (true, true, "both"),
+        f => return Err(format!("format is parquet, text or both, not {f}")),
+    };
+    if ps(p, "folder").is_some_and(|f| !f.trim().is_empty()) {
+        return Err("in the browser a run's tables stay in the page (Download SWAT+ Tables saves them): leave out folder".into());
+    }
+    let fixes = b(p, "fixSwat").unwrap_or(false);
+    let changes = diff(s, &json!({}))?;
+    let st = state_mut(s)?;
+    if st.web_pending.as_ref().is_some_and(|w| w.landed.is_none()) {
+        return Err("a SWAT+ run is already running: wait for it, or cancel it".into());
+    }
+    let files: Vec<(String, Vec<u8>)> = st
+        .project
+        .files
+        .iter()
+        .filter(|(name, _)| !(name.contains("..") || name.starts_with('/')))
+        .map(|(name, file)| (name.clone(), rustgis_swat_txtinout::encode(file)))
+        .collect();
+    let input = web::input_tar(&files)?;
+    // Numbered across the session, so an answer for an earlier project's run never lands here.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    st.web_pending = Some(WebPending {
+        id,
+        changed: changed_files(st),
+        changes: changes["files"].clone(),
+        fixes,
+        format,
+        inputs_sha256: rustgis_swat_run::fingerprint::digest(&files),
+        started: web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        landed: None,
+    });
+    Ok(WebRun { id, input, flags: web::flags(parquet, text, fixes), files: files.len() })
+}
+
+/// Hands a browser run's outcome to the project it was started for, to be landed by
+/// `swat.run {"landed": id}`.
+pub fn web_complete(s: &mut Session, id: u64, end: WebEnd) -> Result<(), String> {
+    let st = state_mut(s).map_err(|_| "the SWAT+ project the run was for was closed".to_string())?;
+    let w = st
+        .web_pending
+        .as_mut()
+        .filter(|w| w.id == id && w.landed.is_none())
+        .ok_or("the SWAT+ run was dropped (its project was closed or opened again)")?;
+    w.landed = Some(match end {
+        WebEnd::Done { output, seconds, days } => Some(Ok((output, seconds, days))),
+        WebEnd::Stopped => None,
+        WebEnd::Failed(e) => Some(Err(e)),
+    });
+    Ok(())
+}
+
+/// The last browser run's tables as the engine's module gave them: a tar archive to download,
+/// with a file name.
+pub fn web_tables(s: &Session) -> Option<(String, &[u8])> {
+    let (n, out) = s.swat.as_ref()?.web_output.as_ref()?;
+    Some((format!("swat-run-{n:04}.tar"), out.tar.as_slice()))
+}
+
+/// Records a browser run that has ended ([`web_complete`]), as a run of the program is recorded:
+/// a stopped run is an error and isn't kept; a failed one is kept and is an error.
+fn land_web(s: &mut Session, id: u64) -> CmdResult {
+    use rustgis_swat_run::web;
+    let st = state_mut(s)?;
+    let w = match st.web_pending.take() {
+        Some(w) if w.id == id && w.landed.is_some() => w,
+        other => {
+            let still = other.as_ref().is_some_and(|w| w.id == id);
+            st.web_pending = other;
+            return Err(if still { "the SWAT+ run is still running" } else { "no SWAT+ run with that number has ended" }.into());
+        }
+    };
+    let Some(Some(ended)) = w.landed else {
+        return Err("the run was stopped".into());
+    };
+    let (output, seconds, days, error) = match ended {
+        Ok((tar, seconds, days)) => match web::Output::read(tar) {
+            Ok(out) => {
+                let error = if out.ok { None } else { Some(out.error.clone().unwrap_or_else(|| "the engine failed".into())) };
+                (Some(out), seconds, days, error)
+            }
+            Err(e) => (None, seconds, days, Some(e)),
+        },
+        Err(e) => (None, 0.0, 0, Some(e)),
+    };
+    st.web_runs += 1;
+    let n = st.web_runs;
+    let tables: Vec<Value> = output.iter().flat_map(|o| o.tables.iter()).map(|(f, _)| json!({"file": f, "rows": Value::Null})).collect();
+    let record = json!({
+        "run": n,
+        "project": Value::Null,
+        "folder": Value::Null,
+        "output": "kept in the page (Download SWAT+ Tables saves them)",
+        "started": w.started,
+        "engine": {"module": web::MODULE, "version": output.as_ref().map(|o| o.version.clone()), "release": rustgis_swat_run::RELEASE, "sha256": web::MODULE_SHA256},
+        "mode": if w.fixes { "fix-swat" } else { "faithful" },
+        "threads": 1,
+        "format": w.format,
+        "changed_files": w.changed,
+        "changes": w.changes,
+        "inputs_sha256": w.inputs_sha256,
+        "ok": error.is_none(),
+        "stopped": false,
+        "days": days,
+        "first": Value::Null,
+        "last": Value::Null,
+        "seconds": seconds,
+        "tables": tables,
+        "notes": output.as_ref().map(|o| o.notes.clone()).unwrap_or_default(),
+        "error": error,
+    });
+    st.runs.push(record.clone());
+    if let Some(e) = error {
+        return Err(format!("the run failed: {e}"));
+    }
+    if let Some(out) = output {
+        st.web_output = Some((n, std::sync::Arc::new(out)));
+    }
+    Ok(record)
 }
 
 fn runs(s: &mut Session, _: &Value) -> CmdResult {
@@ -1388,5 +1712,154 @@ echo '{"event":"done","days":4,"seconds":0.01}'"#,
         assert!(glob("hru*", "HRU0012"));
         assert!(glob("h?d00?", "hyd002"));
         assert!(!glob("frst*", "agrl_lum"));
+    }
+
+    /// The scenario's files zipped under `prefix`, with `extra` files.
+    fn zipped(d: &tempfile::TempDir, prefix: &str, extra: &[(&str, &str)]) -> Vec<u8> {
+        use std::io::Write;
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        let mut names: Vec<_> =
+            std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        for name in names {
+            w.start_file(format!("{prefix}{name}"), opts).unwrap();
+            w.write_all(&std::fs::read(d.path().join(&name)).unwrap()).unwrap();
+        }
+        for (name, text) in extra {
+            w.start_file(*name, opts).unwrap();
+            w.write_all(text.as_bytes()).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    fn b64(bytes: &[u8]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    /// As the browser opens a project: a zipped TxtInOut folder, with the folder's other input
+    /// files but not a run's tables or macOS's resource forks.
+    #[test]
+    fn opens_from_a_zipped_folder() {
+        let d = scenario();
+        let z = zipped(
+            &d,
+            "Ames/TxtInOut/",
+            &[
+                ("Ames/TxtInOut/puddle.ops", "puddle.ops: test\n"),
+                ("Ames/TxtInOut/hru_wb_day.txt", "a table\n"),
+                ("__MACOSX/Ames/TxtInOut/._file.cio", "junk"),
+            ],
+        );
+        let mut s = Session::new(crate::Project::default());
+        let r = s.run("swat.open", &json!({"data": b64(&z)})).unwrap();
+        assert_eq!(r["files"], 7);
+        assert_eq!(r["missing_files"], json!(["print.prt", "soils.sol"]));
+        let st = state(&s).unwrap();
+        assert!(st.dir.is_none());
+        assert!(st.project.files.contains_key("puddle.ops"));
+        assert!(!st.project.files.contains_key("hru_wb_day.txt"));
+
+        // The same archive as a file, on the desktop.
+        let f = tempfile::tempdir().unwrap();
+        let path = f.path().join("Ames.zip");
+        std::fs::write(&path, &z).unwrap();
+        let r = s.run("swat.open", &json!({"path": path.display().to_string()})).unwrap();
+        assert_eq!(r["files"], 7);
+
+        // Two folders, none, or not an archive at all.
+        let mut two = zipped(&d, "a/", &[]);
+        let both = zip::ZipArchive::new(std::io::Cursor::new(zipped(&d, "b/", &[]))).unwrap();
+        let mut w = zip::ZipWriter::new_append(std::io::Cursor::new(std::mem::take(&mut two))).unwrap();
+        w.merge_archive(both).unwrap();
+        let two = w.finish().unwrap().into_inner();
+        let e = s.run("swat.open", &json!({"data": b64(&two)})).unwrap_err();
+        assert!(e.contains("2 TxtInOut folders (a/, b/)"), "{e}");
+        let none = zipped(&tempfile::tempdir().unwrap(), "", &[("readme.md", "x")]);
+        assert!(s.run("swat.open", &json!({"data": b64(&none)})).unwrap_err().contains("no file.cio"));
+        assert!(s.run("swat.open", &json!({"data": b64(b"not a zip")})).unwrap_err().contains("not a ZIP archive"));
+        assert!(s.run("swat.open", &json!({"data": "%%%"})).unwrap_err().contains("base64"));
+    }
+
+    /// The module's answer for a run: its tables and run.json.
+    fn answer(ok: bool) -> Vec<u8> {
+        let report = if ok {
+            r#"{"version":"1.2.0","ok":true,"error":null,"notes":[],"tables":["basin_wb_aa.txt"]}"#
+        } else {
+            r#"{"version":"1.2.0","ok":false,"error":"hru-data.hru: soil s1 not found","notes":[],"tables":[]}"#
+        };
+        let mut files = vec![("run.json".to_string(), report.as_bytes().to_vec())];
+        if ok {
+            files.insert(0, ("basin_wb_aa.txt".to_string(), b"basin_wb_aa\n".to_vec()));
+        }
+        rustgis_swat_run::web::input_tar(&files).unwrap()
+    }
+
+    /// A run in the browser: started with the project as edited, finished by the page, landed and
+    /// recorded as a run of the program is; a stopped run isn't kept, a failed one is.
+    #[test]
+    fn a_browser_run_is_started_finished_and_recorded() {
+        let d = scenario();
+        let mut s = Session::new(crate::Project::default());
+        s.run("swat.open", &json!({"data": b64(&zipped(&d, "", &[]))})).unwrap();
+        s.run("swat.set", &json!({"file": "hydrology.hyd", "column": "esco", "value": 0.5, "match": "hyd001"})).unwrap();
+        assert!(web_start(&mut s, &json!({"folder": "/tmp/x"})).unwrap_err().contains("leave out folder"));
+        assert!(web_start(&mut s, &json!({"format": "csv"})).unwrap_err().contains("format"));
+
+        let w = web_start(&mut s, &json!({})).unwrap();
+        assert_eq!(w.flags, 2, "text tables, faithful");
+        assert_eq!(w.files, 6);
+        let files = rustgis_swat_run::web::index(&w.input).unwrap();
+        let hyd = files
+            .iter()
+            .find(|(n, _)| n == "hydrology.hyd")
+            .map(|(_, r)| String::from_utf8_lossy(&w.input[r.clone()]).into_owned())
+            .unwrap();
+        assert!(hyd.contains("0.50000"), "the run reads the project as edited: {hyd}");
+        assert!(web_start(&mut s, &json!({})).unwrap_err().contains("already running"));
+        assert!(s.run("swat.run", &json!({"landed": w.id})).unwrap_err().contains("still running"));
+
+        web_complete(&mut s, w.id, WebEnd::Done { output: answer(true), seconds: 1.5, days: 731 }).unwrap();
+        let r = s.run("swat.run", &json!({"landed": w.id})).unwrap();
+        assert_eq!(r["run"], 1);
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["mode"], "faithful");
+        assert_eq!(r["days"], 731);
+        assert_eq!(r["changed_files"], json!(["hydrology.hyd"]));
+        assert_eq!(r["engine"]["version"], "1.2.0");
+        assert_eq!(r["engine"]["sha256"], rustgis_swat_run::web::MODULE_SHA256);
+        assert_eq!(r["tables"], json!([{"file": "basin_wb_aa.txt", "rows": null}]));
+        assert_eq!(r["inputs_sha256"].as_str().map(str::len), Some(64));
+        let (name, tar) = web_tables(&s).unwrap();
+        assert_eq!(name, "swat-run-0001.tar");
+        assert!(rustgis_swat_run::web::index(tar).unwrap().iter().any(|(n, _)| n == "basin_wb_aa.txt"));
+        assert!(s.run("swat.run", &json!({"landed": w.id})).unwrap_err().contains("no SWAT+ run"));
+
+        // Stopped: not kept; the next run can start.
+        let w = web_start(&mut s, &json!({"fixSwat": true, "format": "both"})).unwrap();
+        assert_eq!(w.flags, 7);
+        web_complete(&mut s, w.id, WebEnd::Stopped).unwrap();
+        assert!(s.run("swat.run", &json!({"landed": w.id})).unwrap_err().contains("stopped"));
+        assert_eq!(s.run("swat.runs", &json!({})).unwrap()["runs"].as_array().map(Vec::len), Some(1));
+
+        // Failed in the engine, or the module couldn't load: kept, and an error.
+        let w = web_start(&mut s, &json!({})).unwrap();
+        web_complete(&mut s, w.id, WebEnd::Done { output: answer(false), seconds: 0.1, days: 0 }).unwrap();
+        let e = s.run("swat.run", &json!({"landed": w.id})).unwrap_err();
+        assert!(e.contains("soil s1 not found"), "{e}");
+        let w = web_start(&mut s, &json!({})).unwrap();
+        web_complete(&mut s, w.id, WebEnd::Failed("the engine's module isn't on this site".into())).unwrap();
+        assert!(s.run("swat.run", &json!({"landed": w.id})).unwrap_err().contains("isn't on this site"));
+        let runs = s.run("swat.runs", &json!({})).unwrap();
+        assert_eq!(runs["runs"].as_array().map(Vec::len), Some(3));
+        assert_eq!(runs["runs"][2]["ok"], false);
+        // The tables kept are the last good run's.
+        assert_eq!(web_tables(&s).map(|(n, _)| n), Some("swat-run-0001.tar".to_string()));
+
+        // An answer for a project that was closed meanwhile is refused.
+        let w = web_start(&mut s, &json!({})).unwrap();
+        s.run("swat.close", &json!({})).unwrap();
+        assert!(web_complete(&mut s, w.id, WebEnd::Stopped).unwrap_err().contains("closed"));
     }
 }
